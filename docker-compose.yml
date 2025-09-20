@@ -1,0 +1,220 @@
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.3.0
+    ports:
+      - "2181:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - mysql_els_network
+
+  kafka:
+    image: confluentinc/cp-kafka:7.3.0
+    ports:
+      - "9092:9092"
+      - "19092:19092"
+    depends_on:
+      - zookeeper
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:19092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_JMX_OPTS: "-Dcom.sun.management.jmxremote -Dcom.sun.management.jmxremote.authenticate=false -Dcom.sun.management.jmxremote.ssl=false -Dcom.sun.management.jmxremote.rmi.port=1099"  # For JMX exporter
+    networks:
+      - mysql_els_network
+
+  mysql:
+    image: mysql:8.0
+    command: --innodb-use-native-aio=0
+    environment:
+      TERM: linux
+      LANG: 'C.UTF-8'
+      LOG_ROTATION_DAY: 7
+      MYSQL_ROOT_PASSWORD: '123123'
+      MYSQL_PASSWORD: '123123'
+      MYSQL_DATABASE: ecommerce
+    dns:
+      - 1.1.1.1
+    logging:
+      driver: json-file
+      options:
+        max-size: '50m'
+        max-file: '2'
+    restart: 'no'
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'mysqladmin',
+          'ping',
+          '-h',
+          'localhost',
+          '-u',
+          'root',
+          '-p123123'
+        ]
+      interval: 5s
+      timeout: 10s
+      retries: 5
+    ports:
+      - 127.0.0.1:3306:3306
+    volumes:
+      - ./data/mysql:/var/lib/mysql:delegated
+    networks:
+      - mysql_els_network
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.1.2
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    volumes:
+      - ./data/elasticsearch:/usr/share/elasticsearch/data
+    networks:
+      - mysql_els_network
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:9.1.2 # Use the same version as Elasticsearch
+    container_name: kibana
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+      - ELASTICSEARCH_USERNAME=elastic/kibana # If security is enabled
+      - ELASTICSEARCH_PASSWORD=123123 # If security is enabled
+    ports:
+      - "5601:5601"
+    networks:
+      - mysql_els_network
+    depends_on:
+      - elasticsearch
+
+  debezium:
+    build:
+      context: debezium
+      args:
+        JMX_AGENT_VERSION: 0.17.1
+    ports:
+      - "8083:8083"
+      - "8081:8081"
+      - "1976:1976"
+    depends_on:
+      - kafka
+      - mysql
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: 1
+      CONFIG_STORAGE_TOPIC: my_connect_configs
+      OFFSET_STORAGE_TOPIC: my_connect_offsets
+      STATUS_STORAGE_TOPIC: my_connect_statuses
+      CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+      KAFKA_OPTS: -javaagent:/kafka/etc/jmx_prometheus_javaagent.jar=8081:/kafka/etc/config.yml
+      JMXHOST: localhost
+      JMXPORT: "1976"
+    networks:
+      - mysql_els_network
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    ports:
+      - "8080:8080"
+    depends_on:
+      - kafka
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+    networks:
+      - mysql_els_network
+
+  mysqld-exporter:
+    image: prom/mysqld-exporter:latest
+    command: --config.my-cnf=/cfg/.my.cnf
+    ports:
+      - "9104:9104"
+    depends_on:
+      - mysql
+    environment:
+      DATA_SOURCE_NAME: "mysqluser:mysqlpw@(mysql:3306)/ecommerce"
+    volumes:
+      - ./mysqld/config.my-cnf:/cfg/.my.cnf
+    networks:
+      - mysql_els_network
+
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:latest
+    ports:
+      - "9308:9308"
+    depends_on:
+      - kafka
+    command: --kafka.server=kafka:9092
+    networks:
+      - mysql_els_network
+
+  elasticsearch-exporter:
+    image: prometheuscommunity/elasticsearch-exporter:latest
+    ports:
+      - "9114:9114"
+    depends_on:
+      - elasticsearch
+    command: --es.uri=http://elasticsearch:9200
+    networks:
+      - mysql_els_network
+
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+    command: --config.file=/etc/prometheus/prometheus.yml
+    networks:
+      - mysql_els_network
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    volumes:
+      - ./provisioning:/etc/grafana/provisioning
+      - ./data/grafana-data:/var/lib/grafana
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    networks:
+      - mysql_els_network
+
+  # nestjs-app:
+  #   build:
+  #     context: .
+  #     dockerfile: Dockerfile
+  #   container_name: nestjs-app
+  #   ports:
+  #     - "3000:3000"  # App port
+  #     - "9229:9229"  # Debug port if needed
+  #   depends_on:
+  #     - mysql
+  #     - kafka
+  #     - elasticsearch
+  #   volumes:
+  #     - .:/app  # Mount code for hot reload
+  #     - /app/node_modules  # Preserve node_modules
+  #   command: npm run start:dev  # Enables hot reload
+  #   environment:
+  #     NODE_ENV: development
+  #   networks:
+  #     - mysql_els_network
+
+networks:
+  mysql_els_network:
+    driver: bridge
